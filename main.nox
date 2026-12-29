@@ -1,0 +1,307 @@
+connect clib
+connect json
+connect os
+
+define _resolve_database_path(value):
+    value = str(value)
+    if value == ":memory:" or value == "":
+        result value
+    if string.startswith(value, "/") or string.startswith(value, "\\"):
+        result value
+    if len(value) > 2 and value[1] == ":" and (value[2] == "/" or value[2] == "\\"):
+        result value
+    try:
+        root = fs.script_dir()
+    except:
+        root = os.cwd()
+    result root + "/" + value
+
+_native = clib.load("native/noxdb_native.h")
+apilevel = "2.0"
+threadsafety = 1
+paramstyle = "qmark"
+sqlite_version = _native.noxdb_sqlite_version()
+_version_parts = string.split(sqlite_version, ".")
+sqlite_version_info = (int(_version_parts[0]), int(_version_parts[1]), int(_version_parts[2]))
+
+class Error(Exception):
+    define init(self, message=""):
+        self.message = str(message)
+
+class Warning(Exception):
+    define init(self, message=""):
+        self.message = str(message)
+
+class DatabaseError(Error):
+    define init(self, message=""):
+        self.message = str(message)
+
+class InternalError(DatabaseError):
+    define init(self, message=""):
+        self.message = str(message)
+
+class NotSupportedError(DatabaseError):
+    define init(self, message=""):
+        self.message = str(message)
+
+class IntegrityError(DatabaseError):
+    define init(self, message=""):
+        self.message = str(message)
+
+class DataError(DatabaseError):
+    define init(self, message=""):
+        self.message = str(message)
+
+class OperationalError(DatabaseError):
+    define init(self, message=""):
+        self.message = str(message)
+
+class ProgrammingError(DatabaseError):
+    define init(self, message=""):
+        self.message = str(message)
+
+class InterfaceError(Error):
+    define init(self, message=""):
+        self.message = str(message)
+
+class Cursor:
+    define init(self, connection):
+        self.connection = connection
+        self.response = {"rows": [], "columns": [], "changes": 0, "last_insert_rowid": 0}
+        self.position = 0
+        self.row_factory = connection.row_factory
+        self.description = []
+        self.rowcount = -1
+        self.lastrowid = none
+        self.closed = false
+        self.arraysize = 1
+
+    define execute(self, sql, parameters=none):
+        if self.closed:
+            raise ProgrammingError("Cursor is closed")
+        self.response = self.connection._execute(sql, parameters)
+        self.position = 0
+        self.description = []
+        for name in self.response["columns"]:
+            self.description.append((name, none, none, none, none, none, none))
+        if len(self.description) > 0:
+            self.rowcount = -1
+        else:
+            self.rowcount = self.response["changes"]
+        sql_text = string.lower(str(sql))
+        if string.startswith(sql_text, "insert") or string.startswith(sql_text, "replace"):
+            self.lastrowid = self.response["last_insert_rowid"]
+        else:
+            self.lastrowid = none
+        result self
+
+    define executemany(self, sql, parameter_sets):
+        if self.closed:
+            raise ProgrammingError("Cursor is closed")
+        total = 0
+        began_transaction = false
+        if self.connection.in_transaction == false:
+            self.connection._execute("BEGIN")
+            began_transaction = true
+        try:
+            for parameters in parameter_sets:
+                response = self.connection._execute(sql, parameters)
+                total = total + response["changes"]
+            if began_transaction:
+                self.connection.commit()
+        except:
+            if began_transaction:
+                self.connection.rollback()
+            raise
+        self.response = {"rows": [], "columns": [], "changes": total, "last_insert_rowid": 0}
+        self.position = 0
+        self.description = []
+        self.rowcount = total
+        self.lastrowid = none
+        result self
+
+    define fetchone(self):
+        if self.closed:
+            raise ProgrammingError("Cursor is closed")
+        rows = self.response["rows"]
+        if self.position >= len(rows):
+            result none
+        row = rows[self.position]
+        self.position = self.position + 1
+        row = tuple(row)
+        if self.row_factory == none:
+            result row
+        result self.row_factory(self, row)
+
+    define fetchmany(self, size=none):
+        if self.closed:
+            raise ProgrammingError("Cursor is closed")
+        if size == none:
+            size = self.arraysize
+        out = []
+        for i in range(size):
+            if self.position >= len(self.response["rows"]):
+                break
+            row = tuple(self.response["rows"][self.position])
+            if self.row_factory != none:
+                row = self.row_factory(self, row)
+            out.append(row)
+            self.position = self.position + 1
+        result out
+
+    define fetchall(self):
+        result self.fetchmany(len(self.response["rows"]) - self.position)
+
+    define close(self):
+        self.closed = true
+        result none
+
+    define __enter__(self):
+        result self
+
+    define __exit__(self, error_type, error, traceback):
+        self.close()
+        result false
+
+class Row:
+    define init(self, cursor, values):
+        self.values = values
+        self.names = []
+        for column in cursor.description:
+            self.names.append(column[0])
+
+    define __getitem__(self, key):
+        if type(key) == int:
+            result self.values[key]
+        index = 0
+        for name in self.names:
+            if name == key or string.lower(name) == string.lower(str(key)):
+                result self.values[index]
+            index = index + 1
+        raise KeyError(key)
+
+    define __len__(self):
+        result len(self.values)
+
+    define __iter__(self):
+        for value in self.values:
+            yield value
+
+    define keys(self):
+        result self.names
+
+    define __str__(self):
+        result str(self.values)
+
+class Connection:
+    define init(self, handle):
+        self.handle = handle
+        self.closed = false
+        self.row_factory = none
+        self.total_changes = 0
+        self.in_transaction = false
+
+    define _execute(self, sql, parameters=none):
+        if self.closed:
+            raise ProgrammingError("Connection is closed")
+        raw = _native.noxdb_exec_params(self.handle, str(sql), json.encode(parameters))
+        response = json.decode(raw)
+        if response["ok"] == false:
+            code = response["error_code"]
+            code = code % 256
+            if code == 19:
+                raise IntegrityError(response["error"])
+            if code == 20 or code == 25:
+                raise DataError(response["error"])
+            if code == 11 or code == 17:
+                raise InternalError(response["error"])
+            if code == 5 or code == 6 or code == 8 or code == 10 or code == 13 or code == 14 or code == 26:
+                raise OperationalError(response["error"])
+            if code == 0 or code == 21:
+                raise ProgrammingError(response["error"])
+            raise DatabaseError(response["error"])
+        self.total_changes = _native.noxdb_total_changes(self.handle)
+        self.in_transaction = _native.noxdb_in_transaction(self.handle) == 1
+        result response
+
+    define cursor(self):
+        result Cursor(self)
+
+    define execute(self, sql, parameters=none):
+        cur = self.cursor()
+        result cur.execute(sql, parameters)
+
+    define executemany(self, sql, parameter_sets):
+        cur = self.cursor()
+        result cur.executemany(sql, parameter_sets)
+
+    define executescript(self, sql):
+        cur = self.cursor()
+        if self.closed:
+            raise ProgrammingError("Connection is closed")
+        cur.response = json.decode(_native.noxdb_exec(self.handle, str(sql)))
+        self.total_changes = _native.noxdb_total_changes(self.handle)
+        self.in_transaction = _native.noxdb_in_transaction(self.handle) == 1
+        if cur.response["ok"] == false:
+            raise DatabaseError(cur.response["error"])
+        cur.description = []
+        for name in cur.response["columns"]:
+            cur.description.append((name, none, none, none, none, none, none))
+        cur.rowcount = cur.response["changes"]
+        cur.lastrowid = cur.response["last_insert_rowid"]
+        result cur
+
+    define commit(self):
+        if self.closed:
+            raise ProgrammingError("Connection is closed")
+        if _native.noxdb_in_transaction(self.handle):
+            self._execute("COMMIT")
+        result none
+
+    define rollback(self):
+        if self.closed:
+            raise ProgrammingError("Connection is closed")
+        if _native.noxdb_in_transaction(self.handle):
+            self._execute("ROLLBACK")
+        result none
+
+    define close(self):
+        if self.closed == false:
+            _native.noxdb_close(self.handle)
+            self.handle = none
+            self.closed = true
+            self.in_transaction = false
+        result none
+
+    define __enter__(self):
+        if self.closed:
+            raise ProgrammingError("Connection is closed")
+        if _native.noxdb_in_transaction(self.handle) == 0:
+            self._execute("BEGIN")
+        result self
+
+    define __exit__(self, error_type, error, traceback):
+        if error_type == none:
+            self.commit()
+        else:
+            self.rollback()
+        result false
+
+define open(path, timeout=5):
+    handle = _native.noxdb_open(_resolve_database_path(path))
+    if handle == none:
+        raise OperationalError(_native.noxdb_open_error())
+    timeout_result = _native.noxdb_busy_timeout(handle, int(timeout * 1000))
+    if timeout_result != 0:
+        _native.noxdb_close(handle)
+        raise ValueError("timeout must be a non-negative number of seconds")
+    result Connection(handle)
+
+define dict_row(cursor, row):
+    out = {}
+    index = 0
+    for column in cursor.description:
+        out[column[0]] = row[index]
+        index = index + 1
+    result out
+
