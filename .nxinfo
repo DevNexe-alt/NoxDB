@@ -1,4 +1,7 @@
-name = NoxDB
-version = 0.1.0
-entry = main.nox
-description = README.md
+name = "NoxDB"
+version = "0.0.1"
+description = "README.md"
+entry = "main.nox"
+min_nox_version = "0.1.10"
+author = "DevNexe"
+license = "MIT"
