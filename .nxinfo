@@ -5,3 +5,4 @@ entry = "main.nox"
 min_nox_version = "0.1.10"
 author = "DevNexe"
 license = "MIT"
+
